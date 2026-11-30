@@ -20,6 +20,11 @@ for entry in (str(_SERVER), str(_AGENT_EVAL)):
     if entry not in sys.path:
         sys.path.insert(0, entry)
 
+# The harness needs the eval image's pinned deepeval (``bokaclaw-eval``), which
+# the server CI image does not install. Registration inside ``metrics`` is
+# covered by ``test_eval_metrics.py``, which runs everywhere.
+pytest.importorskip("deepeval")
+
 from run_long_horizon import DEFAULT_CASE, DEFAULT_FIXTURES, main, run_case  # noqa: E402
 
 
