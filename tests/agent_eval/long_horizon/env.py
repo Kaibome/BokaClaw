@@ -37,7 +37,7 @@ class ToolSpan:
     error: str | None = None
 
 
-@dataclass
+@dataclass(eq=False)
 class Step:
     """One scripted agent action: a tool call and how long it takes."""
 

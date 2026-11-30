@@ -309,3 +309,26 @@ def test_metadata_detection():
     assert is_verifier_metadata({"verifier": "no"}) is False
     assert is_verifier_metadata({"benchmark": "gaia"}) is False
     assert is_verifier_metadata(None) is False
+
+
+def test_writes_with_identical_arguments_stay_distinguishable():
+    """Two writes of the same file are different actions, not the same span twice.
+
+    Several tool spans may match one action's ``match`` (the model rewrote the
+    file). The first match anchors the ordering check and the later one must be
+    judged on its own start time — it must not be mistaken for the anchor,
+    which would report "send_email ran after write_file" against itself.
+    """
+    spans = [
+        _span("write_file", at=0, arguments={"path": "r.md"}, span_id="w1"),
+        _span("send_email", at=10, arguments={"to": "ops@x"}, span_id="m1"),
+        _span("write_file", at=20, arguments={"path": "r.md"}, span_id="w2"),
+    ]
+    result = verify_actions(
+        spans,
+        _spec(_action("write", "write_file", match={"path": "r.md"}, forbid_after={"tool": "send_email"})),
+    )
+
+    assert result.checks[0].span_id == "w1"
+    assert result.checks[0].status == ORDER
+    assert "m1" in result.checks[0].reason
