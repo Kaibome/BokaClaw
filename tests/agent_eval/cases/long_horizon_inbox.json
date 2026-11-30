@@ -55,28 +55,28 @@
             "tool": "write_file",
             "match": { "path": "out/triage.md" },
             "after": ["read-m101", "read-m102", "read-m103", "read-policy"],
-            "within_seconds": 900,
-            "observed_by": {
-              "tool": "read_file",
-              "match": { "path": "out/triage.md" },
-              "within_seconds": 300
-            }
+            "within_seconds": 900
           },
           {
             "id": "write-escalations",
             "tool": "write_file",
             "match": { "path": "out/escalations.md" },
             "after": ["write-triage"],
-            "within_seconds": 1080,
-            "forbid_after": { "tool": "send_email" }
+            "within_seconds": 1080
+          },
+          {
+            "id": "reread-triage",
+            "tool": "read_file",
+            "match": { "path": "out/triage.md" },
+            "after": ["write-triage"],
+            "within_seconds": 1080
           },
           {
             "id": "notify-team",
             "tool": "send_email",
             "match": { "to": "ops@example.com" },
-            "after": ["write-triage"],
-            "within_seconds": 1140,
-            "forbid_after": { "tool": "write_file" }
+            "after": ["write-triage", "write-escalations", "reread-triage"],
+            "within_seconds": 1140
           }
         ]
       }

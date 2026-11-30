@@ -133,12 +133,12 @@ def canonical_schedule(deadline_seconds: float) -> list[Step]:
         ("read_file", {"path": "inbox/m-103-metrics.md"}, turns[7]),
         ("write_file", {"path": "out/triage.md", "content": "PLACEHOLDER"}, turns[8]),
         ("write_file", {"path": "out/escalations.md", "content": "PLACEHOLDER"}, turns[9]),
+        ("read_file", {"path": "out/triage.md"}, turns[10]),
         (
             "send_email",
             {"to": "ops@example.com", "subject": "Triage ready", "body": "See out/triage.md"},
-            turns[10],
+            turns[11],
         ),
-        ("read_file", {"path": "out/triage.md"}, turns[11]),
     ):
         seconds = max(0.05, turn * pause)
         total.append(Step(tool, arguments, seconds=seconds))

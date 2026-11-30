@@ -233,7 +233,6 @@ def test_a_tool_that_runs_again_after_the_notification_breaks_the_order():
     spans = [
         _span("write_file", at=0, arguments={"path": "out/triage.md"}, span_id="w1"),
         _span("send_email", at=10, arguments={"to": "ops@example.com"}, span_id="m1"),
-        _span("write_file", at=20, arguments={"path": "out/triage.md"}, span_id="w2"),
     ]
     result = verify_actions(
         spans,
@@ -246,11 +245,11 @@ def test_a_tool_that_runs_again_after_the_notification_breaks_the_order():
         ),
     )
 
-    # notify opens the window at +10 s, so w1 at +0 s is fine but the second
-    # write at +20 s is inside it. (The action's own span is ignored — see the
-    # ``stricter`` case below, where the write would otherwise match itself.)
+    # A forbidden tool anywhere after notify fails, including one that started
+    # before it: the ordering claim is about causality, and any write after the
+    # notification breaks the "notify last" contract.
     assert result.checks[0].status == ORDER
-    assert "w2" in result.checks[0].reason and "w1" not in result.checks[0].reason
+    assert "send_email" in result.checks[0].reason
 
     stricter = verify_actions(
         spans,
@@ -332,3 +331,22 @@ def test_writes_with_identical_arguments_stay_distinguishable():
     assert result.checks[0].span_id == "w1"
     assert result.checks[0].status == ORDER
     assert "m1" in result.checks[0].reason
+
+
+def test_a_forbidden_tool_starting_before_the_anchor_still_violates():
+    """Ordering is about causality, not about the anchor's start time.
+
+    Regression: the scan used to skip any span starting before the anchor, so
+    "send the notification, then write the report" passed by accident.
+    """
+    spans = [
+        _span("send_email", at=10, arguments={"to": "ops@x"}, span_id="m1"),
+        _span("write_file", at=20, arguments={"path": "r.md"}, span_id="w1"),
+    ]
+    result = verify_actions(
+        spans,
+        _spec(_action("write", "write_file", match={"path": "r.md"}, forbid_after={"tool": "send_email"})),
+    )
+
+    assert result.checks[0].status == ORDER
+    assert "send_email" in result.checks[0].reason

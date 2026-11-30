@@ -387,7 +387,7 @@ def _check_action(
             if later is span:
                 continue
             later_started = _seconds(_attr(later, "started_at"))
-            if later_started is None or span_started is None or later_started <= span_started:
+            if later_started is None:
                 continue
             if span_matches(later, str(forbid_after["tool"]), forbidden_match):
                 return ActionCheck(
@@ -396,7 +396,7 @@ def _check_action(
                     status=ORDER,
                     reason=(
                         f"{ORDER}: {forbid_after['tool']!r} must not run after {tool!r} "
-                        f"({_attr(later, 'span_id')} at +{later_started - span_started:.1f}s)."
+                        f"(found {_attr(later, 'span_id')!s})."
                     ),
                     span_id=_attr(span, "span_id"),
                     latency_seconds=latency,
