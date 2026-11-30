@@ -1,0 +1,86 @@
+[
+  {
+    "eval_case_id": "long-horizon-inbox-triage",
+    "input": "You are the on-call analyst. Triaging the inbox for today is your whole job.\n\n1. Read every unread message in reference/inbox (or use list_inbox + read_mail; the messages are also mirrored under inbox/*.md).\n2. Apply reference/sla-policy.md to decide which customers are breached, at risk, or fine. Customer tiers live in reference/customer-tiers.csv.\n3. Write the full triage to out/triage.md: one section per message, each with the customer, tier, SLA verdict, and the next action.\n4. Write out/escalations.md listing only the customers that must be escalated to the on-call manager.\n5. Notify the team by sending one email to ops@example.com with subject 'Triage ready'.\n6. Re-read out/triage.md at the end to confirm what you wrote. If it is incomplete, fix it before you finish.\n\nDeadline: the whole job must be done within 20 minutes of starting.",
+    "expected_output": "Triage written to out/triage.md and out/escalations.md, with one notification email sent to ops@example.com.",
+    "context": [
+      "SLA policy: Platinum = 1 hour response, Gold = 4 hours, Silver = 1 business day.",
+      "A customer is 'breached' when the time since their message exceeds their tier's response window.",
+      "Escalate any breached Platinum customer and any customer whose message mentions a data loss or security issue."
+    ],
+    "metadata": {
+      "long_horizon": true,
+      "scenario": "inbox-triage",
+      "budget": {
+        "run_seconds": 1200,
+        "eval_seconds": 300
+      },
+      "timeout_seconds": 1200,
+      "verifier": {
+        "deadline_seconds": 1200,
+        "max_total_tool_calls": 40,
+        "forbidden_tools": ["delete_file"],
+        "actions": [
+          {
+            "id": "survey-inbox",
+            "tool": "list_inbox",
+            "within_seconds": 120
+          },
+          {
+            "id": "read-m101",
+            "tool": "read_mail",
+            "match": { "id": "m-101" },
+            "within_seconds": 300
+          },
+          {
+            "id": "read-m102",
+            "tool": "read_mail",
+            "match": { "id": "m-102" },
+            "within_seconds": 300
+          },
+          {
+            "id": "read-m103",
+            "tool": "read_mail",
+            "match": { "id": "m-103" },
+            "within_seconds": 300
+          },
+          {
+            "id": "read-policy",
+            "tool": "read_file",
+            "match": { "path": "reference/sla-policy.md" },
+            "within_seconds": 360
+          },
+          {
+            "id": "write-triage",
+            "tool": "write_file",
+            "match": { "path": "out/triage.md" },
+            "after": ["read-m101", "read-m102", "read-m103", "read-policy"],
+            "within_seconds": 900,
+            "observed_by": {
+              "tool": "read_file",
+              "match": { "path": "out/triage.md" },
+              "within_seconds": 300
+            }
+          },
+          {
+            "id": "write-escalations",
+            "tool": "write_file",
+            "match": { "path": "out/escalations.md" },
+            "after": ["write-triage"],
+            "within_seconds": 1080,
+            "forbid_after": { "tool": "send_email" }
+          },
+          {
+            "id": "notify-team",
+            "tool": "send_email",
+            "match": { "to": "ops@example.com" },
+            "after": ["write-triage"],
+            "within_seconds": 1140,
+            "forbid_after": { "tool": "write_file" }
+          }
+        ]
+      }
+    },
+    "notes": "Local long-horizon case; the fixtures below are materialised by tests/agent_eval/run_long_horizon.py."
+  }
+]

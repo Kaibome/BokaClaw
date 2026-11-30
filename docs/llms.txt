@@ -12,3 +12,4 @@
 
 - [GAIA Benchmark](https://docs.bokaclaw.ai/eval/gaia-benchmark) [Both]: Use when you need to import GAIA validation cases, materialize attachments, run the smoke benchmark, or interpret the deterministic exact-match score.
 - [DRBench](https://docs.bokaclaw.ai/eval/drbench) [Both]: Use when you need to import DRBench enterprise research tasks, materialize task files, run the minival smoke, or score reports with the official DRBench metrics.
+- [Long-Horizon Eval Harness](https://docs.bokaclaw.ai/eval/long-horizon-harness) [Both]: Use when a task needs more than the 15-minute eval limit, when you need per-phase progress for a long eval, or when you are adding an action-level verifier and a local long-horizon case.

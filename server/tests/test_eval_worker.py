@@ -259,6 +259,102 @@ def test_timeout_settles_failed(monkeypatch):
     assert kwargs["error_code"] == "eval_timeout"
 
 
+def test_timeout_message_names_the_eval_budget_not_the_run_limit(monkeypatch):
+    """The old message blamed EVAL_MAX_RUN_SECONDS, which is now only one input."""
+    release = threading.Event()
+    repo = _FakeRepo()
+
+    def slow(**_):
+        release.wait(10)
+        return _outcome()
+
+    monkeypatch.setattr(worker_module, "evaluate_run", slow)
+    try:
+        _execute(_worker(repo, max_run_seconds=1, run_timeout_seconds=1), _row())
+    finally:
+        release.set()
+
+    _, _, kwargs = repo.finishes[0]
+    assert "worker budget" in kwargs["error_detail"]
+    assert "budget.eval_seconds" in kwargs["error_detail"]
+
+
+def test_a_case_can_raise_its_own_eval_budget(monkeypatch):
+    """metadata.budget.eval_seconds overrides EVAL_MAX_RUN_SECONDS for that case."""
+    repo = _FakeRepo()
+    monkeypatch.setattr(worker_module, "evaluate_run", lambda **_: _outcome())
+    row = _row(golden_snapshot={"metadata": {"budget": {"eval_seconds": 3}}})
+
+    _execute(_worker(repo, max_run_seconds=1), row)
+
+    assert repo.finishes[0][2]["status"] == "completed"
+
+
+def test_a_run_longer_than_the_old_limit_is_still_scored(monkeypatch):
+    """The regression that made long tasks unevaluable: the *run* clock must not
+    settle a finished evaluation as a timeout."""
+    from datetime import datetime, timedelta, timezone
+
+    started_at = datetime.now(timezone.utc) - timedelta(seconds=3000)
+    run = SimpleNamespace(
+        id=RUN_ID,
+        status="completed",
+        started_at=started_at,
+        created_at=started_at,
+        attempt=1,
+        request_payload={"metadata": {"eval_case_id": "long-case"}},
+        total_tokens=1234,
+        partial_content="done",
+    )
+    repo = _FakeRepo(run=run)
+    monkeypatch.setattr(worker_module, "evaluate_run", lambda **_: _outcome())
+    row = _row(golden_snapshot={"metadata": {"budget": {"run_seconds": 1200}}})
+
+    _execute(_worker(repo, max_run_seconds=1), row)
+
+    _, _, kwargs = repo.finishes[0]
+    assert kwargs["status"] == "completed"
+    assert "error_code" not in kwargs
+
+
+def test_progress_rows_are_written_without_a_database(monkeypatch):
+    repo = _FakeRepo()
+    monkeypatch.setattr(worker_module, "evaluate_run", lambda **kwargs: _outcome())
+    phases = []
+    checkpoints = []
+
+    def fake_phase(eval_id, phase, status="running", attempt=1, detail=None):
+        phases.append((phase, status))
+
+    def fake_checkpoint(eval_id, kind, payload):
+        checkpoints.append(kind)
+
+    monkeypatch.setattr(worker_module, "record_phase", fake_phase)
+    monkeypatch.setattr(worker_module, "record_checkpoint", fake_checkpoint)
+    monkeypatch.setattr(worker_module, "seed_run_phases", lambda *args, **kwargs: 0)
+
+    _execute(_worker(repo), _row())
+
+    assert ("loading", "completed") in phases
+    assert ("settling", "completed") in phases
+    assert "run_summary" in checkpoints
+    assert "eval_scored" in checkpoints
+
+
+def test_progress_can_be_disabled(monkeypatch):
+    repo = _FakeRepo()
+    monkeypatch.setattr(worker_module, "evaluate_run", lambda **kwargs: _outcome())
+    phases = []
+    monkeypatch.setattr(worker_module, "record_phase", lambda *a, **k: phases.append(a))
+    monkeypatch.setattr(worker_module, "record_checkpoint", lambda *a, **k: pytest.fail("checkpoint written"))
+    monkeypatch.setattr(worker_module, "seed_run_phases", lambda *a, **k: pytest.fail("phases seeded"))
+
+    _execute(_worker(repo, progress_enabled=False), _row())
+
+    assert phases == []
+    assert repo.finishes[0][2]["status"] == "completed"
+
+
 def test_shutdown_mid_run_leaves_the_row_to_recovery(monkeypatch):
     release = threading.Event()
     repo = _FakeRepo()

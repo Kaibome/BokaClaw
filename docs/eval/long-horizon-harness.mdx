@@ -1,0 +1,227 @@
+---
+title: "长程评测 Harness"
+description: "让评测跑得动 15 分钟以上的任务：双时钟预算、过程与 checkpoint 落库、action 级 verifier，以及一个可本地跑通的长程 case。"
+icon: "hourglass-half"
+---
+
+# 长程评测 Harness：双时钟预算、过程落库与 action 级验证
+
+> 状态：已实现（2026-11-30）
+>
+> 适用范围：`server/app/eval/`、`server/app/routers/evals.py`、`server/alembic/versions/019_*`、
+> `tests/agent_eval/`
+>
+> 配套设计讨论见 `long-horizon-eval-plan.md`（另一份文档，本文只描述已经落地的工程实现）。
+>
+> 相关：`agent-span-evaluation.md`（span 落库结构）、`eval-console-design.md`（评测控制台）。
+
+## 0. 一分钟概览
+
+| 能力 | 落地位置 | 入口 |
+| --- | --- | --- |
+| 评测整体超时与 agent run 超时分离 | `server/app/eval/budget.py`、`worker.py` | golden `metadata.budget` / `metadata.timeout_seconds` |
+| 中间过程落库 + 读取接口 | `progress.py`、迁移 `019`、`GET /evals/{id}`、`GET /evals/{id}/progress` | — |
+| action 级 verifier | `verifier.py`（不依赖 deepeval） | golden `metadata.verifier` |
+| 本地长程 case | `tests/agent_eval/run_long_horizon.py` + `cases/` | 一条命令跑完 |
+
+```bash
+# 离线跑一遍长程 case（真实计时，约 19 分钟）
+python tests/agent_eval/run_long_horizon.py
+
+# 单测/CI：跳过真实等待
+python tests/agent_eval/run_long_horizon.py --fast
+```
+
+## 1. 双时钟预算
+
+### 1.1 为什么要两个时钟
+
+改造前只有一个时钟：`EVAL_MAX_RUN_SECONDS`（默认 900 秒）既是「评测这个 job 能干多久」，
+也被当成「被测 agent run 允许多久」。结果是任何超过 15 分钟的任务都没法被评测 —— 无论失败
+原因是什么，worker 都会把整条评测判为 `eval_timeout`。
+
+改造后拆成两个语义互不相同的预算：
+
+| 时钟 | 回答的问题 | 默认值 | 配置键 |
+| --- | --- | --- | --- |
+| **run 预算** | 被测 agent run 被允许工作多久？ | `EVAL_RUN_TIMEOUT_SECONDS`，默认继承 `EVAL_MAX_RUN_SECONDS`（900 s） | `metadata.budget.run_seconds`、`metadata.run_timeout_seconds`、`metadata.timeout_seconds` |
+| **eval 预算** | 这次评测（读 span、构测试用例、跑 metrics）最多占用 worker 多久？ | `EVAL_MAX_RUN_SECONDS`（900 s） | `metadata.budget.eval_seconds` |
+
+两个时钟都**按 case 覆写**，并且互相独立：给 agent 更多作业时间不会顺带放宽 worker 的占用时间。
+
+### 1.2 解析顺序
+
+对每个键，先看队列里冻结的 golden 快照，再看目标 run 的 `request_payload.metadata`，最后落到
+worker 配置（`budget.resolve_budget`）：
+
+1. `golden_snapshot.metadata`
+2. `agent_runs.request_payload.metadata`
+3. `EvalConfig`
+
+支持的写法（`timeout_seconds` 只影响 run 时钟，这是刻意的：一个键不应该同时加宽两个时钟）：
+
+```json
+{ "metadata": { "timeout_seconds": 1200 } }
+{ "metadata": { "run_timeout_seconds": 1800 } }
+{ "metadata": { "budget": { "timeout_seconds": 1800 } } }
+{ "metadata": { "budget": { "run_seconds": 7200, "eval_seconds": 2400 } } }
+```
+
+取值会被裁剪到 `[1, 7 天]`；`EVAL_MAX_EVAL_SECONDS`（默认 3600）与
+`EVAL_MAX_RUN_BUDGET_SECONDS`（默认 86400）是硬上限，case 要多的时间只会被夹住并写一条
+warning，不会报错。
+
+### 1.3 超时语义的实际变化
+
+* **eval 时钟超时**：与改造前完全一致 —— 判 `failed` + `eval_timeout`，但错误信息改成
+  报出「worker 预算 + 来源 + 怎么放大」，例如
+  `Evaluation exceeded its 900s worker budget (config:EVAL_MAX_RUN_SECONDS); set metadata.budget.eval_seconds ...`。
+* **run 时钟超预算**：**不**判失败。评测照常完成，`GET /evals/{id}` 的 `progress.budget` 里记
+  `run_over_budget: true`；golden 的 `metadata.verifier.deadline_seconds` 会让 verifier 直接给出
+  「超时」结论。这样「agent 太慢」是被测对象的失败，而不是评测系统的失败。
+* **现有 38 个 case**：`metadata` 里没有预算键 → run 时钟 = eval 时钟 = `EVAL_MAX_RUN_SECONDS`
+  = 900 s，行为与改造前逐字节一致（`server/tests/test_eval_budget.py::test_defaults_keep_the_historic_single_clock`
+  与 `test_eval_worker.py::test_timeout_settles_failed` 守着这条线）。
+
+### 1.4 heartbeat / lease 在长任务下的行为
+
+`heartbeat_seconds=10` / `lease_seconds=60` 不需要调整：heartbeat 运行在独立线程里，只有**评测
+线程**长时间卡住才会失联，而评测线程的上限就是 eval 预算（≤ `EVAL_MAX_EVAL_SECONDS`）。长程任务
+的时间花在 **agent run** 上，那段时间 worker 根本没有持有 lease（评测是对已结束的 run 离线重放）。
+新增的 `EVAL_MAX_RUN_ATTEMPTS`（默认 5）只影响「worker 掉线后重新排队」的次数，与超时无关。
+
+## 2. 过程 / 中间结果落库
+
+### 2.1 新表（迁移 `019_add_eval_progress`）
+
+`eval_run_phases` —— 时间线，每行一个阶段，按 `(eval_id, phase, attempt)` 唯一：
+
+| 列 | 说明 |
+| --- | --- |
+| `eval_id` | → `eval_runs.id`，级联删除 |
+| `phase` | `run.agent` / `run.turn.N`（来自 span 树）或 `loading` / `scoring` / `settling`（worker 自身阶段） |
+| `attempt` | 第几次尝试，重试时同一 `phase` 会推进同一行 |
+| `status` | `pending` / `running` / `completed` / `failed` / `skipped` |
+| `started_at` / `ended_at` / `duration_ms` | 时序 |
+| `detail` | JSONB：`model`、`usage`、`tool_calls[]`、`finish_reason` 等 |
+
+`eval_run_checkpoints` —— 追加式中间结果，**永不覆盖**：
+
+| 列 | 说明 |
+| --- | --- |
+| `eval_id` | → `eval_runs.id`，级联删除 |
+| `kind` | `run_summary`（claim 后立刻写）/ `eval_started`（带预算）/ `eval_scored`（打分完成） |
+| `payload` | JSONB：预算、tool 调用数、token、metric 名字、成功与否 |
+
+`run.*` 阶段是**从已落库的 span 树推导**的（`progress.run_phases`）：一次 40 步的长任务读出来是
+40 行 `run.turn.N`，而不是一行「completed」。这也是为什么不改 `agent-loop/` 的采集侧。
+
+### 2.2 读取接口
+
+* `GET /evals/{eval_id}` —— 详情里新增 `progress` 字段（`null` 表示这条评测没有进度行，老数据
+  的响应形状不变）。
+* `GET /evals/{eval_id}/progress` —— 单独读，返回同样的结构；没有进度行时返回全 0 的空结构。
+
+```json
+{
+  "total_phases": 13,
+  "completed_phases": 12,
+  "failed_phases": 0,
+  "current_phase": null,
+  "last_heartbeat_age_seconds": 3.1,
+  "elapsed_seconds": 4.2,
+  "budget": { "run_seconds": 1200, "eval_seconds": 300 },
+  "phases": [{ "phase": "run.turn.7", "status": "completed", "duration_ms": 60000,
+               "detail": { "tool_calls": [{ "name": "read_file", "status": "completed" }] } }],
+  "checkpoints": [{ "kind": "eval_scored", "payload": { "overall_success": true } }]
+}
+```
+
+写入是**尽力而为**的：`progress.record_phase` / `record_checkpoint` 吞掉所有异常，进度故障绝不会让
+评测失败。`EVAL_PROGRESS_ENABLED=false` 可以整体关掉。
+
+## 3. action 级 verifier
+
+`server/app/eval/verifier.py` —— 纯标准库，不 import deepeval，所以能在服务器进程、测试和 harness
+里直接跑。它读的是 **span 时间线**（`span_type="tool"` 的行），不是最终答案。
+
+### 3.1 判定规则
+
+| status | 什么时候出现 |
+| --- | --- |
+| `pass` | 动作在窗口内发生、顺序正确、（若要求）被观测到 |
+| `missing` | 没有任何匹配的 tool span；或命中的 span `status=failed`；或 `status` 与期望不符 |
+| `late` | 发生了，但相对 run 起点的延迟超过 `within_seconds` |
+| `order` | 早于 `after` 里的前置动作；或 `forbid_after` 指定的工具在该动作之后又跑了 |
+| `unobserved` | 副作用发生了，但没有任何后续 span 在窗口内「看到」它 |
+
+全局规则（违反则整条 case 失败，与单个 action 无关）：
+`deadline_seconds`（整个 run 的墙钟）、`max_total_tool_calls`、`forbidden_tools`。
+
+`after` 比较的是**开始时间**：`after` 的前置动作必须严格更早开始；`forbid_after` 忽略动作自身的
+span，因此「同一个工具写了两次」不会被误判。
+
+### 3.2 匹配语义
+
+`match` 逐键比较 `span.input.arguments`（runtime 存放工具参数的位置），取不到时回落到 `span.input`：
+
+```json
+{ "path": "out/triage.md" }            // 相等
+{ "timeout": "5" }                     // 5 == "5"
+{ "url": "~^https://.*\\.example/" }   // ~ 前缀 = 正则
+{ "meta.account": "ana" }              // 点号走嵌套 dict
+```
+
+`observed_by` 默认取 `{ "tool": null, "match": <动作的 match> }`：任何后续工具 span 只要在其
+输入/输出里提到被写入的资源，就算「观测到」。也可以显式写成
+`{ "tool": "read_file", "match": {"path": "..."}, "within_seconds": 300 }`。
+
+### 3.3 注册与结果
+
+* 注册点：`metrics.deterministic_metric_rows()` —— 与 GAIA 精确匹配并列，**不受 judge 开关影响**
+  （确定性、零成本），`evaluator.evaluate_run` 把返回的行直接拼进 `eval_run.metrics`。
+* metric 名：`Long-Horizon Action Verifier`；`details` 里是完整的分动作结论。
+* 没有 verifier 的 case 一行都不会多出来（现有 case 的 metric 列表不变）。
+
+## 4. 可跑通的长程 case
+
+`tests/agent_eval/cases/long_horizon_inbox.json` + `long_horizon_inbox.fixtures.json`：
+
+* 场景：值班分析师的 20 分钟收件箱分诊（3 封邮件 + 3 个参考资料 + 2 个产物 + 1 封通知邮件）。
+* 预算：`budget.run_seconds = 1200`、`budget.eval_seconds = 300`、`verifier.deadline_seconds = 1200`。
+* verifier：8 个 action（调查收件箱、读 3 封邮件、读 SLA 政策、写 triage、写 escalations、发通知），
+  其中 `write-triage` 要求被后续 `read_file` 观测到，`notify-team` 之后不允许再写文件。
+
+```bash
+python tests/agent_eval/run_long_horizon.py            # 真实计时
+python tests/agent_eval/run_long_horizon.py --fast     # 跳等待（单测/CI）
+python tests/agent_eval/run_long_horizon.py --agent broken   # 反例，必须 FAIL
+python tests/agent_eval/run_long_horizon.py --compress 0.1 --json
+```
+
+输出包含：是否通过、每个 action 的结论与延迟、阶段时间线、run 实际墙钟 / 工具调用数 / token
+用量、预算来源、以及一条 `long-horizon:<hash>:<seed>` 遥测行。
+
+> **哪部分是 mock**：LLM 是脚本化 agent（不调用模型、不花钱），文件/邮件环境是内存实现；
+> 时间预算是**真实**的 —— 不加 `--fast` 时脚本真的等待 20 分钟，deadline 判定用的是真实经过时间。
+> span 结构与 `agent_run_spans` 一致，所以 verifier 与进度推导走的是生产代码路径。
+
+## 5. 配置项速查
+
+| 环境变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `EVAL_MAX_RUN_SECONDS` | 900 | **eval 预算**默认值（打分本身能干多久） |
+| `EVAL_RUN_TIMEOUT_SECONDS` | 继承 `EVAL_MAX_RUN_SECONDS` | **run 预算**默认值 |
+| `EVAL_MAX_EVAL_SECONDS` | 3600 | eval 预算硬上限 |
+| `EVAL_MAX_RUN_BUDGET_SECONDS` | 86400 | run 预算硬上限 |
+| `EVAL_MAX_RUN_ATTEMPTS` | 5 | worker 掉线后重新排队的次数上限 |
+| `EVAL_PROGRESS_ENABLED` | true | 是否写进度时间线与 checkpoint |
+| `EVAL_HEARTBEAT_SECONDS` / `EVAL_LEASE_SECONDS` | 10 / 60 | 不变；长任务无需调整 |
+
+## 6. 已知限制
+
+* run 预算是**事后判定**：评测在 run 结束后才跑，超预算只会体现在 `progress.budget.run_over_budget`
+  与 verifier 结论里，不会中断正在进行的 run。
+* 进度行由 worker 写；如果 worker 在 `loading` 之前崩溃，这条评测只会有一行 `claimed`（或没有）。
+* `expected_output` 仍交给 deepeval 的指标；verifier 只判定「动作」，不判定「内容质量」。
+* 失败路径（verifier 判定不通过、case 预算被夹住）已由单测覆盖；尚未用真实模型跑一次长任务。

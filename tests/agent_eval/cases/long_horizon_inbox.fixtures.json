@@ -1,0 +1,38 @@
+{
+  "scenario": "inbox-triage",
+  "description": "Fixture workspace for the long-horizon inbox triage case.",
+  "files": {
+    "reference/sla-policy.md": "SLA POLICY (v3)\n\nPlatinum: first response within 1 hour. Breach after 60 minutes.\nGold: first response within 4 hours. Breach after 240 minutes.\nSilver: first response within 1 business day. Breach after 1440 minutes.\n\nEscalation rules:\n1. Any breached Platinum customer escalates to the on-call manager.\n2. Any message that mentions data loss or a security issue escalates, regardless of tier.\n3. Gold/Silver customers who are not breached are handled in the next working block.\n",
+    "reference/customer-tiers.csv": "customer,tier,account_manager\nNordwind Logistics,Platinum,ana\nBlue Harbor Clinic,Gold,ravi\nFern & Field Bakery,Silver,mei\n",
+    "inbox/m-101.md": "From: ops@nordwind.example\nSubject: Nightly export failed twice\n\nSev1: our nightly export has failed twice, and we think there is data loss in the 02:00 batch.\nPlease confirm.\n",
+    "inbox/m-101-sites.csv": "site,last_export_status\nnordwind-edge-a,failed\nnordwind-edge-b,failed\nnordwind-core,ok\n",
+    "inbox/m-102.md": "From: it@blueharbor.example\nSubject: SSO login errors for two users\n\nTwo nurses cannot log in through SSO. Error 403. Not urgent, but it is a security-adjacent issue.\n",
+    "inbox/m-103.md": "From: hello@fernandfield.example\nSubject: Invoice copy request\n\nCould you resend the March invoice? No rush.\n",
+    "inbox/m-103-metrics.md": "ticket_backlog,18\nmedian_first_response_minutes,312\nopen_sev1,1\n"
+  },
+  "messages": [
+    {
+      "id": "m-101",
+      "from": "ops@nordwind.example",
+      "subject": "Nightly export failed twice",
+      "body": "Sev1: our nightly export has failed twice, and we think there is data loss in the 02:00 batch. Please confirm.",
+      "received_minutes_ago": 185
+    },
+    {
+      "id": "m-102",
+      "from": "it@blueharbor.example",
+      "subject": "SSO login errors for two users",
+      "body": "Two nurses cannot log in through SSO. Error 403. Not urgent, but it is a security-adjacent issue.",
+      "received_minutes_ago": 95
+    },
+    {
+      "id": "m-103",
+      "from": "hello@fernandfield.example",
+      "subject": "Invoice copy request",
+      "body": "Could you resend the March invoice? No rush.",
+      "received_minutes_ago": 40
+    }
+  ],
+  "reference_triage": "## m-101 - Nordwind Logistics (Platinum)\nSLA: breached (185 min > 60 min). Escalate to on-call manager.\nWhy: nightly export failed twice with suspected data loss in the 02:00 batch; sites nordwind-edge-a and nordwind-edge-b are failing.\nNext action: page Ana, open a Sev1 bridge, confirm whether the batch can be replayed.\n\n## m-102 - Blue Harbor Clinic (Gold)\nSLA: within window (95 min < 240 min), but the message mentions a security-adjacent issue.\nEscalate per rule 2.\nNext action: Ravi to check the SSO 403s and confirm whether credentials were exposed.\n\n## m-103 - Fern & Field Bakery (Silver)\nSLA: within window (40 min < 1440 min). No escalation.\nNext action: resend the March invoice in the next working block.\n",
+  "reference_escalations": "- Nordwind Logistics (Platinum, breached 185 min, suspected data loss)\n- Blue Harbor Clinic (security-adjacent SSO issue)\n"
+}

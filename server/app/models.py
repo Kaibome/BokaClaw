@@ -375,6 +375,70 @@ class EvalRun(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
 
+EVAL_PHASE_STATUSES = ("pending", "running", "completed", "failed", "skipped")
+
+
+class EvalRunPhase(Base):
+    """One phase of an eval's execution; the long-horizon progress timeline.
+
+    Rows come from two sources: ``run.*`` phases derived from the target run's
+    span tree (one per LLM iteration plus the root agent span), and worker
+    phases (``claimed`` / ``loading`` / ``scoring`` / ``settling``) written as
+    the evaluation itself progresses. Upserted per ``(eval_id, phase, attempt)``
+    so a retried attempt moves the same row forward instead of duplicating it.
+    """
+
+    __tablename__ = "eval_run_phases"
+    __table_args__ = (
+        UniqueConstraint("eval_id", "phase", "attempt", name="uq_eval_run_phases_eval_phase_attempt"),
+        CheckConstraint(
+            "status IN ('pending', 'running', 'completed', 'failed', 'skipped')",
+            name="ck_eval_run_phases_status",
+        ),
+        CheckConstraint("jsonb_typeof(detail) = 'object'", name="ck_eval_run_phases_detail"),
+        Index("ix_eval_run_phases_eval_started", "eval_id", "started_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    eval_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("eval_runs.id", ondelete="CASCADE"))
+    phase: Mapped[str] = mapped_column(String(64))
+    attempt: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    status: Mapped[str] = mapped_column(String(20), default="running", server_default="running")
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    detail: Mapped[dict] = mapped_column(
+        JSONB,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+    )
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class EvalRunCheckpoint(Base):
+    """Append-only intermediate result for one eval (progress snapshots, partial scores).
+
+    Kept separate from ``eval_runs.metrics`` because checkpoints are history:
+    they are written while the eval runs and are never overwritten.
+    """
+
+    __tablename__ = "eval_run_checkpoints"
+    __table_args__ = (
+        CheckConstraint("jsonb_typeof(payload) = 'object'", name="ck_eval_run_checkpoints_payload"),
+        Index("ix_eval_run_checkpoints_eval_created", "eval_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    eval_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("eval_runs.id", ondelete="CASCADE"))
+    kind: Mapped[str] = mapped_column(String(64))
+    payload: Mapped[dict] = mapped_column(
+        JSONB,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
 class ConversationMessage(Base):
     __tablename__ = "conversation_messages"
     __table_args__ = (

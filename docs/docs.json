@@ -55,7 +55,8 @@
           "eval/eval-console-design",
           "eval/agent-span-evaluation",
           "eval/gaia-benchmark",
-          "eval/drbench"
+          "eval/drbench",
+          "eval/long-horizon-harness"
         ]
       },
       {

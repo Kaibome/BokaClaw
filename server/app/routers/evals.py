@@ -28,6 +28,7 @@ from app.eval.goldens import (
     snapshot_hash,
     upsert_golden,
 )
+from app.eval.progress import load_progress
 from app.eval.repo import EvalRepository
 from app.models import EVAL_STATUSES, TERMINAL_RUN_STATUSES, AgentRun, AgentRunSpan, EvalGolden, EvalRun, User
 
@@ -76,11 +77,46 @@ class EvalRunItem(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class EvalProgressPhase(BaseModel):
+    phase: str
+    status: str
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
+    duration_ms: int | None = None
+    detail: dict = Field(default_factory=dict)
+
+
+class EvalProgressCheckpoint(BaseModel):
+    id: int
+    kind: str
+    payload: dict = Field(default_factory=dict)
+    created_at: datetime
+
+
+class EvalProgress(BaseModel):
+    """Intermediate progress for a queued/running/finished eval.
+
+    Present on ``GET /evals/{eval_id}`` only when the eval has progress rows, so
+    historical evals keep an unchanged payload.
+    """
+
+    total_phases: int
+    completed_phases: int
+    failed_phases: int
+    current_phase: str | None = None
+    last_heartbeat_age_seconds: float | None = None
+    elapsed_seconds: float | None = None
+    budget: dict = Field(default_factory=dict)
+    phases: list[EvalProgressPhase] = Field(default_factory=list)
+    checkpoints: list[EvalProgressCheckpoint] = Field(default_factory=list)
+
+
 class EvalRunDetail(EvalRunItem):
     golden_hash: str
     attempt: int
     warnings: list[str] = Field(default_factory=list)
     metrics: list[MetricResult] = Field(default_factory=list)
+    progress: EvalProgress | None = None
 
 
 class EvalConfigResponse(BaseModel):
@@ -91,6 +127,11 @@ class EvalConfigResponse(BaseModel):
     golden_count: int
     max_attempts: int
     lease_seconds: int
+    # Two-clock budget defaults (docs/eval/long-horizon-harness.md).
+    max_run_seconds: int = 900
+    run_timeout_seconds: int = 900
+    max_eval_seconds: int = 3600
+    max_run_budget_seconds: int = 86400
 
 
 class EvalGoldenItem(BaseModel):
@@ -184,14 +225,23 @@ def _golden_payload(
     )
 
 
-def _detail(row: EvalRun, run_status: str) -> EvalRunDetail:
+def _detail(row: EvalRun, run_status: str, progress: EvalProgress | None = None) -> EvalRunDetail:
     return EvalRunDetail(
         **_item(row, run_status).model_dump(),
         golden_hash=row.golden_hash,
         attempt=row.attempt,
         warnings=list(row.warnings or []),
         metrics=[MetricResult.model_validate(metric) for metric in row.metrics or []],
+        progress=progress,
     )
+
+
+def _progress(eval_id: uuid.UUID) -> EvalProgress | None:
+    """Progress rows for one eval; ``None`` when it has none (old evals)."""
+    view = load_progress(eval_id)
+    if not view.phases and not view.checkpoints:
+        return None
+    return EvalProgress.model_validate(view.as_dict())
 
 
 @router.get("/config", response_model=EvalConfigResponse)
@@ -209,6 +259,10 @@ def get_eval_config(
         golden_count=golden_count,
         max_attempts=config.max_attempts,
         lease_seconds=config.lease_seconds,
+        max_run_seconds=config.max_run_seconds,
+        run_timeout_seconds=config.run_timeout_seconds,
+        max_eval_seconds=config.max_eval_seconds,
+        max_run_budget_seconds=config.max_run_budget_seconds,
     )
 
 
@@ -417,7 +471,23 @@ def get_eval(
     if found is None:
         _error(404, "eval_not_found", f"Eval {eval_id} does not exist.", eval_id=str(eval_id))
     row, run_status = found
-    return _detail(row, run_status)
+    return _detail(row, run_status, _progress(eval_id))
+
+
+@router.get("/{eval_id}/progress", response_model=EvalProgress)
+def get_eval_progress(
+    eval_id: uuid.UUID,
+    _auth: User = Depends(require_admin),
+):
+    """Phase timeline and checkpoints for one eval (also embedded in the detail)."""
+    row = EvalRepository().get(eval_id)
+    if row is None:
+        _error(404, "eval_not_found", f"Eval {eval_id} does not exist.", eval_id=str(eval_id))
+    return _progress(eval_id) or EvalProgress(
+        total_phases=0,
+        completed_phases=0,
+        failed_phases=0,
+    )
 
 
 @router.post("/{eval_id}/cancel", response_model=EvalRunItem, status_code=202)

@@ -59,6 +59,14 @@ class EvalConfig:
     judge_language: str
     tool_allowlist: tuple[str, ...]
     tool_denylist: tuple[str, ...]
+    # Long-horizon budgets. ``max_run_seconds`` above stays the budget for the
+    # evaluation itself (deepeval work); the two fields below bound the
+    # *system under test* and the worker's hard ceiling.
+    run_timeout_seconds: int = 900
+    max_run_attempts: int = 5
+    max_eval_seconds: int = 3600
+    max_run_budget_seconds: int = 86400
+    progress_enabled: bool = True
 
     @property
     def judge_available(self) -> bool:
@@ -82,6 +90,14 @@ def load_eval_config() -> EvalConfig:
         judge_language=os.environ.get("EVAL_JUDGE_LANGUAGE", "zh").strip().lower() or "zh",
         tool_allowlist=_env_list("EVAL_TOOL_ALLOWLIST"),
         tool_denylist=_env_list("EVAL_TOOL_DENYLIST"),
+        # Defaults keep every pre-existing case on the historic 900 s single
+        # clock: the run clock only differs once a case or the operator asks
+        # for it.
+        run_timeout_seconds=max(30, _env_int("EVAL_RUN_TIMEOUT_SECONDS", _env_int("EVAL_MAX_RUN_SECONDS", 900))),
+        max_run_attempts=max(1, _env_int("EVAL_MAX_RUN_ATTEMPTS", 5)),
+        max_eval_seconds=max(30, _env_int("EVAL_MAX_EVAL_SECONDS", 3600)),
+        max_run_budget_seconds=max(30, _env_int("EVAL_MAX_RUN_BUDGET_SECONDS", 86400)),
+        progress_enabled=_env_bool("EVAL_PROGRESS_ENABLED", True),
     )
 
 

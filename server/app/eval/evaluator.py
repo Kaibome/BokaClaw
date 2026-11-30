@@ -14,13 +14,18 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.eval import adapter
-from app.eval.gaia import gaia_metric_row, is_gaia_metadata
+from app.eval.gaia import GAIA_METRIC_NAME
 from app.eval.goldens import (
     golden_fields_from_snapshot,
     snapshot_hash,
     validate_snapshot,
 )
-from app.eval.metrics import build_conversational_metrics, build_metrics, metric_names
+from app.eval.metrics import (
+    build_conversational_metrics,
+    build_metrics,
+    deterministic_metric_rows,
+    metric_names,
+)
 
 
 class EvalExecutionError(RuntimeError):
@@ -52,8 +57,25 @@ def evaluate_run(
     judge_language: str = "zh",
     tool_allowlist: tuple[str, ...] = (),
     tool_denylist: tuple[str, ...] = (),
+    on_progress: Any = None,
 ) -> EvalOutcome:
+    """Score one persisted run.
+
+    ``on_progress`` is an optional ``callable(phase: str, detail: dict)`` the
+    worker uses to publish progress rows while this runs. It is never allowed
+    to change the outcome: exceptions from it are swallowed.
+    """
     started = time.perf_counter()
+
+    def progress(phase: str, **detail: Any) -> None:
+        if on_progress is None:
+            return
+        try:
+            on_progress(phase, detail)
+        except Exception:  # noqa: BLE001 - progress must never fail an eval
+            pass
+
+    progress("scoring", stage="start", spans=len(spans))
 
     if golden_snapshot is not None and snapshot_hash(golden_snapshot) != golden_hash:
         raise EvalExecutionError(
@@ -72,7 +94,6 @@ def evaluate_run(
     golden = _build_golden(golden_snapshot) if golden_snapshot is not None else None
     test_case = adapter.to_llm_test_case(spans, run=run, golden=golden)
     raw_actual_output = getattr(test_case, "actual_output", None)
-    raw_expected_output = (golden_snapshot or {}).get("expected_output")
 
     warnings: list[str] = []
     if use_llm_judge:
@@ -101,7 +122,8 @@ def evaluate_run(
     # DisplayConfig does not silence deepeval's end-of-run banner, so capture
     # its console output. The worker only needs the returned TestResults.
     test_results: list[Any] = []
-    for case, case_metrics in groups:
+    for group_index, (case, case_metrics) in enumerate(groups):
+        progress("scoring", stage="deepeval", group=group_index, metrics=len(case_metrics))
         console = io.StringIO()
         try:
             with contextlib.redirect_stdout(console), contextlib.redirect_stderr(console):
@@ -148,16 +170,23 @@ def evaluate_run(
                 }
             )
 
-    gaia_row: dict[str, Any] | None = None
-    if is_gaia_metadata((golden_snapshot or {}).get("metadata")):
-        gaia_row = gaia_metric_row(raw_actual_output, raw_expected_output)
-        metric_rows.append(gaia_row)
+    local_rows = deterministic_metric_rows(
+        spans=spans,
+        golden_snapshot=golden_snapshot,
+        actual_output=raw_actual_output,
+    )
+    metric_rows.extend(local_rows)
+    gaia_row: dict[str, Any] | None = next(
+        (row for row in local_rows if row["name"] == GAIA_METRIC_NAME), None
+    )
 
     if gaia_row is not None:
         overall_success = bool(gaia_row["success"]) and not gaia_row["skipped"] and not gaia_row["error"]
     else:
         scored = [row for row in metric_rows if not row["skipped"]]
         overall_success = bool(scored) and all(row["success"] is not False and not row["error"] for row in scored)
+
+    progress("scoring", stage="done", metrics=len(metric_rows))
 
     costs = [data.evaluation_cost for data in metrics_data if data.evaluation_cost is not None]
     judge_model = next((data.evaluation_model for data in metrics_data if data.evaluation_model), None)

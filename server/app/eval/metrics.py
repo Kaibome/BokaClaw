@@ -12,6 +12,9 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Any
 
+from app.eval.gaia import gaia_metric_row, is_gaia_metadata
+from app.eval.verifier import verifier_metric_row
+
 _CHINESE_INSTRUCTION = (
     "语言要求：所有面向用户的说明性文本字段（reason、analysis、explanation、summary 等）"
     "必须使用简体中文撰写；JSON 键名、枚举值（如 yes/no/borderline）、数字、工具名"
@@ -182,3 +185,29 @@ def metric_names(metrics: list[Any]) -> dict[str, float | None]:
         getattr(metric, "__name__", type(metric).__name__): getattr(metric, "threshold", None)
         for metric in metrics
     }
+
+
+def deterministic_metric_rows(
+    *,
+    spans: list[Any],
+    golden_snapshot: dict[str, Any] | None,
+    actual_output: str | None,
+) -> list[dict[str, Any]]:
+    """Metric rows that are computed locally instead of by deepeval.
+
+    Registration point for every non-judge scorer that reads the raw span tree
+    or the final answer:
+
+    * ``metadata.verifier`` — the long-horizon action verifier
+      (:mod:`app.eval.verifier`).
+    * ``metadata.benchmark == "gaia"`` — exact-match scoring (pre-existing).
+
+    Both run regardless of the judge switch: they are deterministic and free.
+    """
+    metadata = (golden_snapshot or {}).get("metadata")
+    rows: list[dict[str, Any]] = []
+    if isinstance(metadata, dict) and isinstance(metadata.get("verifier"), dict):
+        rows.append(verifier_metric_row(spans, metadata["verifier"]))
+    if is_gaia_metadata(metadata):
+        rows.append(gaia_metric_row(actual_output, (golden_snapshot or {}).get("expected_output")))
+    return rows

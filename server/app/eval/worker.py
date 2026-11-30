@@ -20,8 +20,10 @@ from typing import Any
 os.environ.setdefault("DEEPEVAL_TELEMETRY_OPT_OUT", "1")
 os.environ.setdefault("DEEPEVAL_CACHE_FOLDER", "/tmp/deepeval")
 
+from app.eval.budget import EvalBudget, resolve_budget
 from app.eval.config import EvalConfig, apply_judge_env, load_eval_config
 from app.eval.evaluator import EvalExecutionError, evaluate_run
+from app.eval.progress import record_checkpoint, record_phase, run_phases, seed_run_phases
 from app.eval.repo import EvalRepository
 
 log = logging.getLogger("eval.worker")
@@ -37,6 +39,30 @@ class EvalWorker:
         self._stop = threading.Event()
         self._last_recover = 0.0
         self._last_prune = 0.0
+        self._current_row: Any = None
+
+    def _progress(self, eval_id: Any, phase: str, status: str = "running", **detail: Any) -> None:
+        """Best-effort progress write; never let it disturb the evaluation."""
+        if not getattr(self.config, "progress_enabled", True):
+            return
+        try:
+            record_phase(
+                eval_id,
+                phase,
+                status,
+                attempt=int(getattr(self._current_row, "attempt", 1) or 1),
+                detail=detail or None,
+            )
+        except Exception:  # noqa: BLE001
+            log.debug("progress write failed for eval %s phase %s", eval_id, phase, exc_info=True)
+
+    def _checkpoint(self, eval_id: Any, kind: str, payload: dict[str, Any]) -> None:
+        if not getattr(self.config, "progress_enabled", True):
+            return
+        try:
+            record_checkpoint(eval_id, kind, payload)
+        except Exception:  # noqa: BLE001
+            log.debug("checkpoint write failed for eval %s", eval_id, exc_info=True)
 
     def run_forever(self) -> int:
         apply_judge_env(self.config)
@@ -136,6 +162,7 @@ class EvalWorker:
             heartbeat.join(timeout=2)
 
     def _execute(self, row: Any, cancel_flag: threading.Event, lost_flag: threading.Event) -> None:
+        self._current_row = row
         run = self.repo.get_run(row.run_id)
         if run is None:
             self._finish_failed(row, "eval_run_not_found", "The target agent run no longer exists.")
@@ -149,7 +176,15 @@ class EvalWorker:
             )
             return
 
+        budget = self._budget(row, run)
+        self._publish_run_progress(row, run, spans, budget)
+
         box: dict[str, Any] = {}
+
+        def progress(phase: str, detail: dict[str, Any] | None = None) -> None:
+            if phase == "scoring" and isinstance(detail, dict) and detail.get("stage") == "start":
+                self._checkpoint(row.id, "eval_started", {"budget": budget.as_dict()})
+            self._progress(row.id, phase, "running", **(detail or {}))
 
         def target() -> None:
             try:
@@ -163,15 +198,17 @@ class EvalWorker:
                     judge_language=self.config.judge_language,
                     tool_allowlist=self.config.tool_allowlist,
                     tool_denylist=self.config.tool_denylist,
+                    on_progress=progress,
                 )
             except EvalExecutionError as exc:
                 box["error"] = exc
             except Exception as exc:  # noqa: BLE001 - worker must always settle the row
                 box["error"] = EvalExecutionError("eval_execution_failed", str(exc))
 
+        self._progress(row.id, "loading", "completed", spans=len(spans), budget=budget.as_dict())
         thread = threading.Thread(target=target, name=f"eval-run-{row.id}", daemon=True)
         thread.start()
-        deadline = time.monotonic() + self.config.max_run_seconds
+        deadline = time.monotonic() + budget.eval_seconds
         while thread.is_alive() and time.monotonic() < deadline and not self._stop.is_set():
             thread.join(timeout=1.0)
 
@@ -181,11 +218,13 @@ class EvalWorker:
                 # timed out. Stop heartbeating and let stale recovery requeue it.
                 log.info("eval %s still running at shutdown; leaving the row to stale recovery", row.id)
                 return
-            log.error("eval %s exceeded %ss", row.id, self.config.max_run_seconds)
+            log.error("eval %s exceeded %ss", row.id, budget.eval_seconds)
+            self._progress(row.id, "scoring", "failed", reason="eval_timeout", budget=budget.as_dict())
             self._finish_failed(
                 row,
                 "eval_timeout",
-                f"Evaluation exceeded EVAL_MAX_RUN_SECONDS={self.config.max_run_seconds}.",
+                f"Evaluation exceeded its {budget.eval_seconds}s worker budget ({budget.eval_source}); "
+                "set metadata.budget.eval_seconds to allow more time for this case.",
             )
             return
 
@@ -199,6 +238,16 @@ class EvalWorker:
             return
 
         outcome = box["outcome"]
+        self._checkpoint(
+            row.id,
+            "eval_scored",
+            {
+                "overall_success": outcome.overall_success,
+                "metric_names": [row_.get("name") for row_ in outcome.metrics],
+                "duration_ms": outcome.duration_ms,
+                "budget": budget.as_dict(),
+            },
+        )
         if cancel_flag.is_set():
             self.repo.finish(
                 row.id,
@@ -231,12 +280,56 @@ class EvalWorker:
         if not settled:
             log.warning("eval %s changed owner before it could be settled", row.id)
         else:
+            self._progress(row.id, "settling", "completed", overall_success=outcome.overall_success)
             log.info(
-                "eval %s completed: overall=%s in %sms",
+                "eval %s completed: overall=%s in %sms (eval budget %ss, run budget %ss)",
                 row.id,
                 outcome.overall_success,
                 outcome.duration_ms,
+                budget.eval_seconds,
+                budget.run_seconds,
             )
+
+    def _budget(self, row: Any, run: Any) -> EvalBudget:
+        budget = resolve_budget(golden_snapshot=row.golden_snapshot, run=run, config=self.config)
+        for warning in budget.warnings:
+            log.warning("eval %s budget: %s", row.id, warning)
+        if budget.run_over_budget:
+            log.warning(
+                "eval %s scores a run that took %.0fs, over its %ss run budget (%s)",
+                row.id,
+                budget.run_elapsed_seconds,
+                budget.run_seconds,
+                budget.run_source,
+            )
+        return budget
+
+    def _publish_run_progress(self, row: Any, run: Any, spans: list[Any], budget: EvalBudget) -> None:
+        """Write the phase timeline once so progress is visible immediately.
+
+        Independent of ``progress_enabled`` only in the sense that a dead
+        database is ignored: this is the read side of ``/evals/{id}``.
+        """
+        if not self.config.progress_enabled:
+            return
+        try:
+            attempt = int(getattr(row, "attempt", 1) or 1)
+            phases = run_phases(spans)
+            seed_run_phases(row.id, phases, attempt=attempt)
+            record_checkpoint(
+                row.id,
+                "run_summary",
+                {
+                    "run_id": str(getattr(run, "id", "")),
+                    "run_status": getattr(run, "status", None),
+                    "phases": len(phases),
+                    "tool_calls": sum(1 for span in spans if getattr(span, "span_type", None) == "tool"),
+                    "total_tokens": getattr(run, "total_tokens", None),
+                    "budget": budget.as_dict(),
+                },
+            )
+        except Exception:  # noqa: BLE001
+            log.debug("run progress publish failed for eval %s", row.id, exc_info=True)
 
     def _finish_failed(self, row: Any, code: str, detail: str) -> None:
         self.repo.finish(
