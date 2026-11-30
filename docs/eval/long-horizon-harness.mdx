@@ -151,14 +151,22 @@ warning，不会报错。
 | `pass` | 动作在窗口内发生、顺序正确、（若要求）被观测到 |
 | `missing` | 没有任何匹配的 tool span；或命中的 span `status=failed`；或 `status` 与期望不符 |
 | `late` | 发生了，但相对 run 起点的延迟超过 `within_seconds` |
-| `order` | 早于 `after` 里的前置动作；或 `forbid_after` 指定的工具在该动作之后又跑了 |
+| `order` | 早于 `after` 里的前置动作开始；或 `forbid_after` 指定的工具在该动作所在 run 里也出现了 |
 | `unobserved` | 副作用发生了，但没有任何后续 span 在窗口内「看到」它 |
 
 全局规则（违反则整条 case 失败，与单个 action 无关）：
 `deadline_seconds`（整个 run 的墙钟）、`max_total_tool_calls`、`forbidden_tools`。
 
-`after` 比较的是**开始时间**：`after` 的前置动作必须严格更早开始；`forbid_after` 忽略动作自身的
-span，因此「同一个工具写了两次」不会被误判。
+`after` 比较的是**开始时间**：`after` 的前置动作必须严格更早开始。
+
+`forbid_after` 是「之后不能再发生」的因果约束，**不看先后**：只要该工具在同一个 run 里出现过
+（排除被判定动作自身的 span），就判 `order`。这样既覆盖「通知之后又改了文件」，也覆盖
+「先通知、后写报告」这种看起来顺序相反、实际同样违反『通知必须是最后一步』的写法。被判定动作的
+锚点 span 按 `span_id` 排除，所以同一个文件写两次不会被误判成自己。
+
+> 反例：日志里曾出现 `'send_email' must not run after 'write_file' (tool:11 ...)`，
+> 但 `tool:11` 其实比锚点更早开始 —— 那是旧实现跳过了「开始时间更早」的 span。现在这类
+> 场景一律判 `order`，`server/tests/test_eval_verifier.py::test_a_forbidden_tool_starting_before_the_anchor_still_violates` 守着它。
 
 ### 3.2 匹配语义
 
@@ -188,8 +196,9 @@ span，因此「同一个工具写了两次」不会被误判。
 
 * 场景：值班分析师的 20 分钟收件箱分诊（3 封邮件 + 3 个参考资料 + 2 个产物 + 1 封通知邮件）。
 * 预算：`budget.run_seconds = 1200`、`budget.eval_seconds = 300`、`verifier.deadline_seconds = 1200`。
-* verifier：8 个 action（调查收件箱、读 3 封邮件、读 SLA 政策、写 triage、写 escalations、发通知），
-  其中 `write-triage` 要求被后续 `read_file` 观测到，`notify-team` 之后不允许再写文件。
+* verifier：9 个 action（调查收件箱、读 3 封邮件、读 SLA 政策、写 triage、写 escalations、
+  回读 triage、发通知）。`write-triage` / `write-escalations` 都要求先读完 3 封邮件和政策，
+  回读必须发生在写之后，通知必须在回读之后。
 
 ```bash
 python tests/agent_eval/run_long_horizon.py            # 真实计时
